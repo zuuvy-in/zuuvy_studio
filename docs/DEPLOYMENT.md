@@ -10,12 +10,21 @@ first run builds everything from nothing.
 | Stack | Resources |
 |---|---|
 | `ZsiteBase` | Media bucket (pictures; `t/*` public-read, retained), SES domain identity for `zuuvy.site` (DKIM, MAIL FROM `mail.zuuvy.site`), VPC (2 AZs, no NAT), Aurora PostgreSQL 16 Serverless v2 (encrypted, TLS enforced, 7-day backups, deletion protection), Secrets Manager secrets (admin and app database passwords, the credential-sealing key — names generated, find them by the stack's Resources tab), ECS cluster, migration task |
-| `ZsiteServices` | Application Load Balancer, ACM wildcard certificate for `zuuvy.site` + `*.zuuvy.site`, Route 53 records (apex, `*`, `studio`), Fargate services: studio ×1, renderer ×2–6 (CPU autoscaling), worker ×1, CloudWatch log groups, IAM access to Amazon Bedrock |
+| `ZsiteServices` | Application Load Balancer, ACM wildcard certificate for `zuuvy.site` + `*.zuuvy.site`, Route 53 records (apex, `*`, `studio`), Fargate services: studio ×1 (0.25 vCPU), renderer ×1–3 (0.5 vCPU, CPU autoscaling), worker ×1 on Fargate Spot, CloudWatch log groups, IAM access to Amazon Bedrock |
 
-Rough running cost at the defaults: about $150–200/month (Aurora at 0.5 ACU,
-four small Fargate tasks, the load balancer, public IPv4 addresses), plus
-Bedrock usage — all AWS services, so startup credits apply. Set `DB_MIN_ACU=0`
-to let the database pause when idle.
+Rough running cost at the defaults: about $125/month (Aurora at 0.5 ACU
+≈ $65, three small Fargate tasks with the worker on Spot ≈ $31, the load
+balancer ≈ $18, public IPv4 addresses ≈ $18), plus Bedrock usage — all AWS
+services, so startup credits apply.
+
+The large lever left is the database: moving to a small fixed instance saves
+≈ $50/month ("Moving off Aurora", below). `DB_MIN_ACU=0` is the other way, but
+bots request pages every hour of the day, so in practice it would rarely pause. It
+lets Aurora pause after 5 idle minutes, and the worker then backs off to
+polling every 6 minutes while there is nothing to do, since any open
+connection keeps the database awake. The price: the first request after a
+pause — a storefront visitor's, too — waits ~15s, and a job queued in a quiet
+spell (an order to Zuuvy, an email) can wait up to 6 minutes.
 
 ## GitHub: what to store
 
@@ -48,7 +57,9 @@ Optionally add required reviewers to approve each deploy. Then add these
 | `ZSITE_IMAGE_MODEL` | *(optional)* `global.amazon.nova-2-omni-v1:0` | Bedrock image model for AI pictures (Nova Canvas is Legacy) |
 | `ZSITE_IMAGE_REGION` | *(optional)* `ap-south-1` | Region the image model is called from; empty = the stack's |
 | `EMAIL_ENABLED` | *(optional)* `true` | Send email through SES. Leave unset until the DKIM records are in and SES production access is granted — see "Email" |
-| `DB_MIN_ACU` | *(optional)* `0.5` | Aurora minimum capacity; `0` pauses when idle |
+| `DB_MIN_ACU` | *(optional)* `0.5` | Aurora minimum capacity; `0` pauses when idle and slows the worker's idle polling (see the cost note above) |
+| `RENDERER_MIN` / `RENDERER_MAX` | *(optional)* `1` / `3` | Renderer task floor and ceiling; `RENDERER_MIN=2` keeps a spare so one task dying is not a minute of 503s |
+| `DATABASE` | *(optional)* `aurora` | Which database serves: `aurora`, `prepare` or `instance` — see "Moving off Aurora" |
 | `DB_ENGINE_VERSION` | *(optional)* `16.11` | Aurora PostgreSQL version. AWS retires old minor versions; list what the region offers with `aws rds describe-db-engine-versions --engine aurora-postgresql --region ap-south-1 --query "DBEngineVersions[].EngineVersion"` |
 
 ### AI editing with a Claude API key
@@ -201,3 +212,29 @@ Merge to `main` (or push the first commit to it). The first run takes about
 - **Deleting everything:** the database has deletion protection and snapshots
   on delete; the `zsite/app` secret is retained. Disable protection
   deliberately before `cdk destroy`.
+
+## Moving off Aurora
+
+`DATABASE` moves the data from Aurora to a `db.t4g.micro` RDS PostgreSQL
+instance (≈ $17/month instead of ≈ $67). Take the steps in order:
+
+1. **Prepare.** Set the variable `DATABASE=prepare` and deploy. The instance and
+   the copy task appear; Aurora still serves.
+2. **Rehearse.** Run the copy task (`CopyTaskDefinitionArn` in the stack's
+   outputs, same subnets and security group as the migration task). It recreates
+   the instance's database from Aurora and compares every table. Aurora is only read.
+3. **Cut over, at a quiet time.** First stop the worker (set its service's desired
+   count to 0 and wait for the task to end): a job caught half-way could not be
+   marked done and would run again on the new database, sending an order twice.
+   Check the count is back to 1 after the deploy. Then run the copy task with `FINAL=1` in its
+   environment. That first makes Aurora read-only, so sites keep loading but
+   sign-ins, orders and edits fail until the switch is finished. The task fails
+   if any table differs. Then set `DATABASE=instance` and deploy.
+4. **Remove Aurora** in a later change, after a week or so without trouble.
+
+To undo step 3 before the switch, run on Aurora, as `zsite_admin`:
+`set default_transaction_read_only = off; alter database zsite reset default_transaction_read_only;`
+(the first statement matters: the setting applies to your session too). To go back after the
+switch, do the same and set `DATABASE=prepare`; anything written to the instance
+in the meantime stays there and must be copied by hand. Never go from
+`instance` straight to `aurora`: that asks CloudFormation to delete the instance.

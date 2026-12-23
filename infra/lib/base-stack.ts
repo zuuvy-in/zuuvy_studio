@@ -3,6 +3,7 @@
  * network, database, secrets, the ECS cluster, and the one-off migration task.
  * Deployed first; the pipeline then runs the migration task, then ZsiteServices.
  */
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CfnOutput, Duration, IgnoreMode, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
 import * as ec2 from "aws-cdk-lib/aws-ec2";
@@ -26,6 +27,9 @@ export class BaseStack extends Stack {
   readonly vpc: ec2.Vpc;
   readonly appSecurityGroup: ec2.SecurityGroup;
   readonly db: rds.DatabaseCluster;
+  /** The database that serves, per cfg.database. */
+  readonly dbHost: string;
+  readonly dbPort: number;
   readonly appDbSecret: secrets.Secret;
   readonly appSecrets: secrets.Secret;
   readonly cluster: ecs.Cluster;
@@ -83,6 +87,9 @@ export class BaseStack extends Stack {
       writer: rds.ClusterInstance.serverlessV2("writer"),
       serverlessV2MinCapacity: cfg.dbMinAcu,
       serverlessV2MaxCapacity: cfg.dbMaxAcu,
+      // Only meaningful at DB_MIN_ACU=0: pause after the shortest idle Aurora allows.
+      // Any open connection holds it awake, which is why the worker backs off (see ServicesStack).
+      ...(cfg.dbMinAcu === 0 ? { serverlessV2AutoPauseDuration: Duration.minutes(5) } : {}),
       vpc: this.vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
       securityGroups: [dbSg],
@@ -92,6 +99,43 @@ export class BaseStack extends Stack {
       deletionProtection: true,
       removalPolicy: RemovalPolicy.SNAPSHOT,
     });
+
+    // The small fixed-size instance that replaces Aurora: the data is tens of
+    // megabytes and Aurora's floor costs several times as much. See "Moving off
+    // Aurora" in docs/DEPLOYMENT.md for the order of the steps.
+    let instance: rds.DatabaseInstance | undefined;
+    if (cfg.database !== "aurora") {
+      const pgEngine = rds.DatabaseInstanceEngine.postgres({ version: rds.PostgresEngineVersion.of("16.13", "16") });
+      instance = new rds.DatabaseInstance(this, "DbInstance", {
+        engine: pgEngine,
+        instanceType: ec2.InstanceType.of(ec2.InstanceClass.T4G, ec2.InstanceSize.MICRO),
+        credentials: rds.Credentials.fromGeneratedSecret(DB_ADMIN_USER),
+        databaseName: DB_NAME,
+        allocatedStorage: 20,
+        maxAllocatedStorage: 100,
+        storageType: rds.StorageType.GP3,
+        vpc: this.vpc,
+        vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
+        securityGroups: [dbSg],
+        parameterGroup: new rds.ParameterGroup(this, "DbInstanceParams", { engine: pgEngine, parameters: { "rds.force_ssl": "1" } }),
+        storageEncrypted: true,
+        backupRetention: Duration.days(7),
+        deletionProtection: true,
+        removalPolicy: RemovalPolicy.SNAPSHOT,
+      });
+    }
+    const serving =
+      cfg.database === "instance" && instance
+        ? { host: instance.instanceEndpoint.hostname, port: instance.instanceEndpoint.port, admin: instance.secret! }
+        : { host: this.db.clusterEndpoint.hostname, port: this.db.clusterEndpoint.port, admin: this.db.secret! };
+    this.dbHost = serving.host;
+    this.dbPort = serving.port;
+    // Keep both addresses exported whichever one serves. This stack deploys before
+    // ZsiteServices, and CloudFormation refuses to drop an export still in use.
+    for (const e of [this.db.clusterEndpoint, ...(instance ? [instance.instanceEndpoint] : [])]) {
+      this.exportValue(e.hostname);
+      this.exportValue(e.port);
+    }
 
     // The application's own login (Row-Level Security binds it; see 0001_init.sql).
     this.appDbSecret = new secrets.Secret(this, "AppDbSecret", {
@@ -117,7 +161,12 @@ export class BaseStack extends Stack {
       removalPolicy: RemovalPolicy.RETAIN,
     });
 
-    this.cluster = new ecs.Cluster(this, "Cluster", { vpc: this.vpc, clusterName: "zsite" });
+    this.cluster = new ecs.Cluster(this, "Cluster", {
+      vpc: this.vpc,
+      clusterName: "zsite",
+      // FARGATE_SPOT for the worker: ~70% cheaper, and an interrupted job is just retried from the outbox.
+      enableFargateCapacityProviders: true,
+    });
 
     this.toolsImage = ecs.ContainerImage.fromAsset(REPO_ROOT, {
       file: "infra/docker/tools.Dockerfile",
@@ -132,8 +181,8 @@ export class BaseStack extends Stack {
       command: ["npx", "tsx", "scripts/deploy-migrate.ts"],
       logging: ecs.LogDrivers.awsLogs({ streamPrefix: "migrate", logGroup: migrateLogs }),
       environment: {
-        DB_HOST: this.db.clusterEndpoint.hostname,
-        DB_PORT: String(this.db.clusterEndpoint.port),
+        DB_HOST: serving.host,
+        DB_PORT: String(serving.port),
         DB_NAME,
         DB_SSL: "1",
         DB_ADMIN_USER,
@@ -142,10 +191,36 @@ export class BaseStack extends Stack {
         ...(cfg.showcaseSeed ? { SHOWCASE_SEED: cfg.showcaseSeed } : {}),
       },
       secrets: {
-        DB_ADMIN_PASSWORD: ecs.Secret.fromSecretsManager(this.db.secret!, "password"),
+        DB_ADMIN_PASSWORD: ecs.Secret.fromSecretsManager(serving.admin, "password"),
         DB_APP_PASSWORD: ecs.Secret.fromSecretsManager(this.appDbSecret, "password"),
       },
     });
+
+    // Copies Aurora into the instance (scripts/copy-database.sh). Only while Aurora
+    // serves: it replaces the instance's contents, so it must not exist afterwards.
+    if (cfg.database === "prepare" && instance) {
+      const copy = new ecs.FargateTaskDefinition(this, "CopyTask", { cpu: 512, memoryLimitMiB: 1024 });
+      copy.addContainer("copy", {
+        image: ecs.ContainerImage.fromRegistry("public.ecr.aws/docker/library/postgres:16"),
+        entryPoint: ["bash", "-c"],
+        command: [readFileSync(join(REPO_ROOT, "scripts/copy-database.sh"), "utf8")],
+        logging: ecs.LogDrivers.awsLogs({ streamPrefix: "copy", logGroup: migrateLogs }),
+        environment: {
+          DB_NAME,
+          DB_ADMIN_USER,
+          SRC_HOST: this.db.clusterEndpoint.hostname,
+          SRC_PORT: String(this.db.clusterEndpoint.port),
+          DST_HOST: instance.instanceEndpoint.hostname,
+          DST_PORT: String(instance.instanceEndpoint.port),
+          PGSSLMODE: "require",
+        },
+        secrets: {
+          SRC_PASSWORD: ecs.Secret.fromSecretsManager(this.db.secret!, "password"),
+          DST_PASSWORD: ecs.Secret.fromSecretsManager(instance.secret!, "password"),
+        },
+      });
+      new CfnOutput(this, "CopyTaskDefinitionArn", { value: copy.taskDefinitionArn });
+    }
 
     // Pictures for the media library. Objects under t/<tenant>/ are public
     // (a website's images are), keys are unique per upload so a cached URL
