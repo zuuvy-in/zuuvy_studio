@@ -53,13 +53,16 @@ Optionally add required reviewers to approve each deploy. Then add these
 
 ### AI editing with a Claude API key
 
-1. AWS Secrets Manager (the stack's region) → Store a new secret → Other type →
-   Plaintext: only the key, no JSON. Name it `zsite/anthropic-api-key`. Never put
-   the key in GitHub. Do this first: without it the studio and worker cannot start.
+1. GitHub → Settings → Environments → `production` → add the **secret**
+   `ANTHROPIC_API_KEY` (a secret, not a variable: variables are readable).
 2. GitHub variables: set `ZSITE_AI_PROVIDER` to `anthropic`, and delete
    `ZSITE_AI_MODEL` and `ZSITE_AI_FALLBACK_MODEL` if they name Bedrock models
    (empty = `claude-opus-5`).
-3. Deploy. A changed key is picked up when the services next restart.
+3. Deploy. The pipeline hands the key to CloudFormation as a hidden parameter,
+   which keeps it in AWS Secrets Manager; only the studio and worker get it.
+
+To change the key, update the GitHub secret and deploy a new commit (services
+read the key when they start, and a new commit restarts them).
 
 Pictures (`ZSITE_IMAGE_MODEL`) still use Bedrock. To go back, clear
 `ZSITE_AI_PROVIDER` and deploy.

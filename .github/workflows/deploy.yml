@@ -80,7 +80,7 @@ jobs:
       # "external" when DNS stays at the registrar (Hostinger); then CERTIFICATE_ARN is required.
       DNS_PROVIDER: ${{ vars.DNS_PROVIDER }}
       CERTIFICATE_ARN: ${{ vars.CERTIFICATE_ARN }}
-      # "anthropic" = Claude, with the API key read from AWS Secrets Manager; empty = Bedrock.
+      # "anthropic" = Claude, with the ANTHROPIC_API_KEY secret (passed to the services deploy only); empty = Bedrock.
       ZSITE_AI_PROVIDER: ${{ vars.ZSITE_AI_PROVIDER }}
       ZSITE_AI_MODEL: ${{ vars.ZSITE_AI_MODEL }}
       ZSITE_AI_FALLBACK_MODEL: ${{ vars.ZSITE_AI_FALLBACK_MODEL }}
@@ -161,7 +161,17 @@ jobs:
 
       - name: Deploy services (load balancer, certificate, DNS, studio, renderer, worker)
         working-directory: infra
-        run: npx cdk deploy ZsiteServices --require-approval never --outputs-file services-outputs.json
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          PARAMS=()
+          if [ "$ZSITE_AI_PROVIDER" = "anthropic" ]; then
+            if [ -z "$ANTHROPIC_API_KEY" ]; then echo "::error::ZSITE_AI_PROVIDER is anthropic but the ANTHROPIC_API_KEY secret is not set"; exit 1; fi
+            # A hidden parameter: CloudFormation stores it in Secrets Manager.
+            PARAMS=(--parameters "ZsiteServices:AnthropicApiKey=$ANTHROPIC_API_KEY")
+          fi
+          npx cdk deploy ZsiteServices --require-approval never --outputs-file services-outputs.json "${PARAMS[@]}"
 
       - name: Read addresses
         id: urls

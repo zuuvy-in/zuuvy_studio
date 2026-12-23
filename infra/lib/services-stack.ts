@@ -18,7 +18,7 @@
  *
  * Switching is a redeploy with the variable changed.
  */
-import { CfnOutput, Duration, IgnoreMode, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
+import { CfnOutput, CfnParameter, Duration, IgnoreMode, RemovalPolicy, SecretValue, Stack, type StackProps } from "aws-cdk-lib";
 import * as acm from "aws-cdk-lib/aws-certificatemanager";
 import * as cloudfront from "aws-cdk-lib/aws-cloudfront";
 import * as origins from "aws-cdk-lib/aws-cloudfront-origins";
@@ -139,12 +139,18 @@ export class ServicesStack extends Stack {
       SECRETS_KEY: ecs.Secret.fromSecretsManager(base.appSecrets, "SECRETS_KEY"),
     };
 
-    // Claude's API key, for the services that run the AI only. The secret must exist
-    // before a deploy with ZSITE_AI_PROVIDER=anthropic, or their tasks cannot start.
-    const aiSecrets: Record<string, ecs.Secret> =
-      cfg.aiProvider === "anthropic"
-        ? { ANTHROPIC_API_KEY: ecs.Secret.fromSecretsManager(secretsmanager.Secret.fromSecretNameV2(this, "AnthropicApiKey", cfg.anthropicSecretName)) }
-        : {};
+    // Claude's API key, for the services that run the AI only. It arrives as a hidden
+    // (NoEcho) parameter from the pipeline, so it is never in the template or its
+    // outputs, and CloudFormation keeps it in Secrets Manager.
+    const aiSecrets: Record<string, ecs.Secret> = {};
+    if (cfg.aiProvider === "anthropic") {
+      const key = new CfnParameter(this, "AnthropicApiKey", { type: "String", noEcho: true, minLength: 20, description: "Claude API key (GitHub secret ANTHROPIC_API_KEY)" });
+      const secret = new secretsmanager.Secret(this, "AnthropicSecret", {
+        description: "Claude API key for Zuuvy Sites AI editing",
+        secretStringValue: SecretValue.cfnParameter(key),
+      });
+      aiSecrets.ANTHROPIC_API_KEY = ecs.Secret.fromSecretsManager(secret);
+    }
 
     // Amazon Nova (and any Bedrock model named in ZSITE_AI_MODEL), including
     // cross-region inference profiles, which route to several regions.
