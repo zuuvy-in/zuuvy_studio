@@ -28,6 +28,7 @@ import * as ecs from "aws-cdk-lib/aws-ecs";
 import * as elbv2 from "aws-cdk-lib/aws-elasticloadbalancingv2";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as logs from "aws-cdk-lib/aws-logs";
+import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as route53 from "aws-cdk-lib/aws-route53";
 import * as targets from "aws-cdk-lib/aws-route53-targets";
 import type { Construct } from "constructs";
@@ -109,7 +110,7 @@ export class ServicesStack extends Stack {
       DB_PORT: String(base.db.clusterEndpoint.port),
       DB_NAME,
       DB_SSL: "1",
-      ZSITE_AI_PROVIDER: "bedrock",
+      ZSITE_AI_PROVIDER: cfg.aiProvider,
       AWS_REGION: this.region,
       ZUUVY_API_URL: cfg.zuuvyApiUrl,
       ZSITE_ALLOW_CUSTOM_ZUUVY_URL: "0",
@@ -137,6 +138,13 @@ export class ServicesStack extends Stack {
       DB_APP_PASSWORD: ecs.Secret.fromSecretsManager(base.appDbSecret, "password"),
       SECRETS_KEY: ecs.Secret.fromSecretsManager(base.appSecrets, "SECRETS_KEY"),
     };
+
+    // Claude's API key, for the services that run the AI only. The secret must exist
+    // before a deploy with ZSITE_AI_PROVIDER=anthropic, or their tasks cannot start.
+    const aiSecrets: Record<string, ecs.Secret> =
+      cfg.aiProvider === "anthropic"
+        ? { ANTHROPIC_API_KEY: ecs.Secret.fromSecretsManager(secretsmanager.Secret.fromSecretNameV2(this, "AnthropicApiKey", cfg.anthropicSecretName)) }
+        : {};
 
     // Amazon Nova (and any Bedrock model named in ZSITE_AI_MODEL), including
     // cross-region inference profiles, which route to several regions.
@@ -199,7 +207,7 @@ export class ServicesStack extends Stack {
         image,
         command: opts.command,
         environment: env,
-        secrets,
+        secrets: opts.bedrock ? { ...secrets, ...aiSecrets } : secrets,
         portMappings: opts.port ? [{ containerPort: opts.port }] : [],
         logging: ecs.LogDrivers.awsLogs({
           streamPrefix: name,
