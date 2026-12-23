@@ -1,5 +1,5 @@
 /**
- * Does a Bedrock model work in the site builder — not just in the playground?
+ * Does a model work in the site builder — not just in the playground?
  * Runs one real edit on a sample site with the builder's own tools and
  * instructions, with no fallback, and prints every round trip and the exact
  * error, so "it chats fine but the builder fails" has an answer.
@@ -7,10 +7,12 @@
  *   npm run ai:check -- global.moonshotai.kimi-k3
  *   npm run ai:check -- global.openai.gpt-5.4 "Add an FAQ about delivery"
  *
- * Uses your AWS credentials (AWS_PROFILE or keys) and AWS_REGION (default ap-south-1).
+ *   npm run ai:check -- claude-opus-5        (Claude's API, ANTHROPIC_API_KEY from .env)
+ *
+ * Bedrock ids use your AWS credentials (AWS_PROFILE or keys) and AWS_REGION (default ap-south-1).
  */
 import { BedrockRuntimeClient, type ConverseCommand, type ConverseCommandOutput } from "@aws-sdk/client-bedrock-runtime";
-import { bedrockProvider, editSite } from "@zsite/ai";
+import { anthropicProvider, bedrockProvider, editSite } from "@zsite/ai";
 import { getTemplate } from "@zsite/core";
 
 const model = process.argv[2];
@@ -19,6 +21,9 @@ if (!model) {
   console.error("usage: npm run ai:check -- <model id> [prompt]");
   process.exit(2);
 }
+// A bare "claude-…" id is Anthropic's own API; Bedrock's ids carry a vendor prefix.
+const claude = model.startsWith("claude-");
+if (claude && !process.env.ANTHROPIC_API_KEY) process.loadEnvFile(new URL("../.env", import.meta.url));
 const region = process.env.AWS_REGION || "ap-south-1";
 const real = new BedrockRuntimeClient({ region });
 let round = 0;
@@ -55,7 +60,8 @@ try {
     model,
     fallbackModel: "",
     mcp: false,
-    runner: bedrockProvider({ client: client as unknown as BedrockRuntimeClient, region }),
+    provider: claude ? "anthropic" : "bedrock",
+    runner: claude ? anthropicProvider() : bedrockProvider({ client: client as unknown as BedrockRuntimeClient, region }),
     context: { businessName: "Asha Bakes", siteKind: "landing", categories: [], productCount: 0, catalogueSource: null },
   });
   console.log(`\n✓ ${model} works in the builder: ${r.operations.length} change(s) in ${r.usage.requests} round(s).`);

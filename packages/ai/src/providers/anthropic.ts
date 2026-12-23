@@ -1,12 +1,10 @@
 /**
- * Claude through Anthropic's API — kept as a switchable provider
- * (ZSITE_AI_PROVIDER=anthropic) for when credits or budget allow it. The
- * SDK's tool runner drives the loop; tools are the same SiteTools as every
- * other provider.
+ * Claude through Anthropic's API, with an API key (ZSITE_AI_PROVIDER=anthropic,
+ * ANTHROPIC_API_KEY). The SDK's tool runner drives the loop; tools are the same
+ * SiteTools as every other provider, and validate their own input.
  */
 import Anthropic from "@anthropic-ai/sdk";
 import { betaTool } from "@anthropic-ai/sdk/helpers/beta/json-schema";
-import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { toolJsonSchema } from "./bedrock";
 import { AgentError } from "../errors";
 import { type Provider, emptyUsage, isImageFormat } from "./types";
@@ -25,16 +23,19 @@ export function anthropicProvider(opts: { client?: Anthropic } = {}): Provider {
     });
     const runner = client.beta.messages.toolRunner({
       model,
-      max_tokens: 16000,
+      // Thinking counts towards this, and one turn can build a whole page. A limit
+      // this high has to be streamed, or the request can time out.
+      max_tokens: 64000,
+      stream: true,
       max_iterations: maxIterations,
       // A policy decline on the primary model is retried on a fallback server-side.
       betas: ["server-side-fallback-2026-07-01"],
       fallbacks: "default",
+      // The conversation so far is resent on every round of the loop: cache it too.
+      cache_control: { type: "ephemeral" },
       system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
       tools: tools.map((t) =>
-        t.jsonSchema
-          ? betaTool({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) as { type: "object" }, run: (input) => t.run(input) })
-          : betaZodTool({ name: t.name, description: t.description, inputSchema: t.inputSchema, run: (input) => t.run(input) }),
+        betaTool({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) as { type: "object" }, run: (input) => t.run(input) }),
       ),
       messages: [{ role: "user", content: [...content, { type: "text", text: user }] }],
     });
@@ -42,10 +43,12 @@ export function anthropicProvider(opts: { client?: Anthropic } = {}): Provider {
     const usage = emptyUsage();
     let last: Anthropic.Beta.BetaMessage | null = null;
     try {
-      for await (const message of runner) {
+      for await (const stream of runner) {
+        const message = await stream.finalMessage();
         last = message;
         usage.requests++;
-        usage.input_tokens += message.usage.input_tokens;
+        // Cache writes are billed input that `input_tokens` leaves out.
+        usage.input_tokens += message.usage.input_tokens + (message.usage.cache_creation_input_tokens ?? 0);
         usage.output_tokens += message.usage.output_tokens;
         usage.cache_read_input_tokens += message.usage.cache_read_input_tokens ?? 0;
       }
@@ -60,6 +63,11 @@ export function anthropicProvider(opts: { client?: Anthropic } = {}): Provider {
       throw e;
     }
     if (!last) throw new AgentError("The AI returned nothing.");
+    // Stopped part-way: half an edit must not be saved as a finished version.
+    if (last.stop_reason === "max_tokens") throw Object.assign(new AgentError("The AI's reply was cut off mid-edit. Try a smaller change."), { usage: { ...usage } });
+    if (last.stop_reason === "model_context_window_exceeded") {
+      throw Object.assign(new AgentError("This site is too large for the AI model's context. Try a smaller change."), { usage: { ...usage } });
+    }
     const finalText = last.content
       .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
       .map((b) => b.text.trim())

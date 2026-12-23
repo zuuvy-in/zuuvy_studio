@@ -40,6 +40,7 @@ Optionally add required reviewers to approve each deploy. Then add these
 | `DNS_PROVIDER` | *(optional)* `external` | DNS stays at the registrar; needs `CERTIFICATE_ARN`. See "Keeping DNS at the registrar" |
 | `CERTIFICATE_ARN` | *(optional)* `arn:aws:acm:ap-south-1:…` | An issued ACM certificate for `zuuvy.site` + `*.zuuvy.site` |
 | `DOMAIN_READY` | *(optional)* `true` | Set once `zuuvy.site`'s nameservers point at the Route 53 zone. Until then (unset) the studio and sites are served on CloudFront `*.cloudfront.net` addresses — see "Before the domain is ready" |
+| `ZSITE_AI_PROVIDER` | *(optional)* `anthropic` | Claude with an API key instead of Bedrock; needs the secret described below |
 | `ZSITE_AI_MODEL` | *(optional)* `apac.amazon.nova-pro-v1:0` | Bedrock model for AI edits; empty = that default. Any Bedrock model with tool use works, e.g. `global.anthropic.claude-sonnet-5` |
 | `ZSITE_AI_FALLBACK_MODEL` | *(optional)* | Model used when `ZSITE_AI_MODEL` cannot be (not enabled, IAM, region); empty = `apac.amazon.nova-pro-v1:0`, `none` = off |
 | `UNSPLASH_ACCESS_KEY` / `PEXELS_API_KEY` | *(optional, secrets)* | Stock-photo search in the editor's design kit (Unsplash first) |
@@ -50,8 +51,21 @@ Optionally add required reviewers to approve each deploy. Then add these
 | `DB_MIN_ACU` | *(optional)* `0.5` | Aurora minimum capacity; `0` pauses when idle |
 | `DB_ENGINE_VERSION` | *(optional)* `16.11` | Aurora PostgreSQL version. AWS retires old minor versions; list what the region offers with `aws rds describe-db-engine-versions --engine aurora-postgresql --region ap-south-1 --query "DBEngineVersions[].EngineVersion"` |
 
-If you later switch AI editing to Claude, put `ANTHROPIC_API_KEY` in AWS
-Secrets Manager and inject it in `infra/lib/services-stack.ts` — not in GitHub.
+### AI editing with a Claude API key
+
+1. GitHub → Settings → Environments → `production` → add the **secret**
+   `ANTHROPIC_API_KEY` (a secret, not a variable: variables are readable).
+2. GitHub variables: set `ZSITE_AI_PROVIDER` to `anthropic`, and delete
+   `ZSITE_AI_MODEL` and `ZSITE_AI_FALLBACK_MODEL` if they name Bedrock models
+   (empty = `claude-opus-5`).
+3. Deploy. The pipeline hands the key to CloudFormation as a hidden parameter,
+   which keeps it in AWS Secrets Manager; only the studio and worker get it.
+
+To change the key, update the GitHub secret and deploy a new commit (services
+read the key when they start, and a new commit restarts them).
+
+Pictures (`ZSITE_IMAGE_MODEL`) still use Bedrock. To go back, clear
+`ZSITE_AI_PROVIDER` and deploy.
 
 ## AWS: one-time setup (about 15 minutes, in the console)
 

@@ -17,6 +17,8 @@ export type DeployConfig = {
   certificateArn: string;
   studioHost: string;
   appVersion: string;
+  /** "bedrock" (the task role) or "anthropic" (Claude; the API key is the ZsiteServices parameter AnthropicApiKey). */
+  aiProvider: "bedrock" | "anthropic";
   aiModel: string;
   aiFallbackModel: string;
   unsplashKey: string;
@@ -65,6 +67,7 @@ export function loadConfig(): DeployConfig {
     certificateArn: process.env.CERTIFICATE_ARN || "",
     studioHost: `${process.env.STUDIO_SUBDOMAIN || "studio"}.${domain}`,
     appVersion: process.env.APP_VERSION || "local",
+    aiProvider: process.env.ZSITE_AI_PROVIDER === "anthropic" ? "anthropic" : "bedrock",
     aiModel: process.env.ZSITE_AI_MODEL || "",
     // Used when aiModel cannot be (not enabled, IAM); empty = the provider default, "none" = off.
     aiFallbackModel: process.env.ZSITE_AI_FALLBACK_MODEL || "",
