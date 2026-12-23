@@ -17,6 +17,8 @@ export type DeployConfig = {
   certificateArn: string;
   studioHost: string;
   appVersion: string;
+  /** "bedrock" (the task role) or "anthropic" (Claude; the API key is the ZsiteServices parameter AnthropicApiKey). */
+  aiProvider: "bedrock" | "anthropic";
   aiModel: string;
   aiFallbackModel: string;
   unsplashKey: string;
@@ -31,6 +33,11 @@ export type DeployConfig = {
   dbEngineVersion: string;
   dbMinAcu: number;
   dbMaxAcu: number;
+  /**
+   * Which database serves: "aurora"; "prepare" (Aurora serves, the small instance and the
+   * copy task exist beside it); "instance" (the small instance serves, Aurora kept for rollback).
+   */
+  database: "aurora" | "prepare" | "instance";
   /** Renderer task floor and ceiling for CPU autoscaling. */
   rendererMin: number;
   rendererMax: number;
@@ -58,6 +65,10 @@ export function loadConfig(): DeployConfig {
       throw new Error("DNS_PROVIDER=external needs CERTIFICATE_ARN (an issued ACM certificate) — see docs/DEPLOYMENT.md");
     }
   }
+  const database = process.env.DATABASE || "aurora";
+  if (database !== "aurora" && database !== "prepare" && database !== "instance") {
+    throw new Error(`DATABASE must be aurora, prepare or instance, not "${database}" — see docs/DEPLOYMENT.md`);
+  }
   return {
     account: process.env.CDK_DEFAULT_ACCOUNT || required("AWS_ACCOUNT_ID"),
     region: process.env.CDK_DEFAULT_REGION || process.env.AWS_REGION || "ap-south-1",
@@ -68,6 +79,7 @@ export function loadConfig(): DeployConfig {
     certificateArn: process.env.CERTIFICATE_ARN || "",
     studioHost: `${process.env.STUDIO_SUBDOMAIN || "studio"}.${domain}`,
     appVersion: process.env.APP_VERSION || "local",
+    aiProvider: process.env.ZSITE_AI_PROVIDER === "anthropic" ? "anthropic" : "bedrock",
     aiModel: process.env.ZSITE_AI_MODEL || "",
     // Used when aiModel cannot be (not enabled, IAM); empty = the provider default, "none" = off.
     aiFallbackModel: process.env.ZSITE_AI_FALLBACK_MODEL || "",
@@ -92,6 +104,7 @@ export function loadConfig(): DeployConfig {
     // `||`, not `??`: an unset GitHub variable arrives as "", which must mean the default.
     dbMinAcu: Number(process.env.DB_MIN_ACU || 0.5),
     dbMaxAcu: Number(process.env.DB_MAX_ACU || 4),
+    database,
     // One renderer is enough at today's traffic; autoscaling adds more on CPU.
     // RENDERER_MIN=2 buys a spare for a task that dies (ECS replaces one in about a minute).
     rendererMin: Number(process.env.RENDERER_MIN || 1),

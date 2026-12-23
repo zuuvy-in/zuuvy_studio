@@ -10,14 +10,16 @@ first run builds everything from nothing.
 | Stack | Resources |
 |---|---|
 | `ZsiteBase` | Media bucket (pictures; `t/*` public-read, retained), SES domain identity for `zuuvy.site` (DKIM, MAIL FROM `mail.zuuvy.site`), VPC (2 AZs, no NAT), Aurora PostgreSQL 16 Serverless v2 (encrypted, TLS enforced, 7-day backups, deletion protection), Secrets Manager secrets (admin and app database passwords, the credential-sealing key — names generated, find them by the stack's Resources tab), ECS cluster, migration task |
-| `ZsiteServices` | Application Load Balancer, ACM wildcard certificate for `zuuvy.site` + `*.zuuvy.site`, Route 53 records (apex, `*`, `studio`), Fargate services: studio ×1, renderer ×1–3 (CPU autoscaling), worker ×1 on Fargate Spot, CloudWatch log groups, IAM access to Amazon Bedrock |
+| `ZsiteServices` | Application Load Balancer, ACM wildcard certificate for `zuuvy.site` + `*.zuuvy.site`, Route 53 records (apex, `*`, `studio`), Fargate services: studio ×1 (0.25 vCPU), renderer ×1–3 (0.5 vCPU, CPU autoscaling), worker ×1 on Fargate Spot, CloudWatch log groups, IAM access to Amazon Bedrock |
 
-Rough running cost at the defaults: about $120–140/month (Aurora at 0.5 ACU
-≈ $50, three small Fargate tasks with the worker on Spot ≈ $45, the load
+Rough running cost at the defaults: about $125/month (Aurora at 0.5 ACU
+≈ $65, three small Fargate tasks with the worker on Spot ≈ $31, the load
 balancer ≈ $18, public IPv4 addresses ≈ $18), plus Bedrock usage — all AWS
 services, so startup credits apply.
 
-The one large lever left is `DB_MIN_ACU=0` (≈ $45/month less while idle). It
+The large lever left is the database: moving to a small fixed instance saves
+≈ $50/month ("Moving off Aurora", below). `DB_MIN_ACU=0` is the other way, but
+bots request pages every hour of the day, so in practice it would rarely pause. It
 lets Aurora pause after 5 idle minutes, and the worker then backs off to
 polling every 6 minutes while there is nothing to do, since any open
 connection keeps the database awake. The price: the first request after a
@@ -47,6 +49,7 @@ Optionally add required reviewers to approve each deploy. Then add these
 | `DNS_PROVIDER` | *(optional)* `external` | DNS stays at the registrar; needs `CERTIFICATE_ARN`. See "Keeping DNS at the registrar" |
 | `CERTIFICATE_ARN` | *(optional)* `arn:aws:acm:ap-south-1:…` | An issued ACM certificate for `zuuvy.site` + `*.zuuvy.site` |
 | `DOMAIN_READY` | *(optional)* `true` | Set once `zuuvy.site`'s nameservers point at the Route 53 zone. Until then (unset) the studio and sites are served on CloudFront `*.cloudfront.net` addresses — see "Before the domain is ready" |
+| `ZSITE_AI_PROVIDER` | *(optional)* `anthropic` | Claude with an API key instead of Bedrock; needs the secret described below |
 | `ZSITE_AI_MODEL` | *(optional)* `apac.amazon.nova-pro-v1:0` | Bedrock model for AI edits; empty = that default. Any Bedrock model with tool use works, e.g. `global.anthropic.claude-sonnet-5` |
 | `ZSITE_AI_FALLBACK_MODEL` | *(optional)* | Model used when `ZSITE_AI_MODEL` cannot be (not enabled, IAM, region); empty = `apac.amazon.nova-pro-v1:0`, `none` = off |
 | `UNSPLASH_ACCESS_KEY` / `PEXELS_API_KEY` | *(optional, secrets)* | Stock-photo search in the editor's design kit (Unsplash first) |
@@ -56,10 +59,24 @@ Optionally add required reviewers to approve each deploy. Then add these
 | `EMAIL_ENABLED` | *(optional)* `true` | Send email through SES. Leave unset until the DKIM records are in and SES production access is granted — see "Email" |
 | `DB_MIN_ACU` | *(optional)* `0.5` | Aurora minimum capacity; `0` pauses when idle and slows the worker's idle polling (see the cost note above) |
 | `RENDERER_MIN` / `RENDERER_MAX` | *(optional)* `1` / `3` | Renderer task floor and ceiling; `RENDERER_MIN=2` keeps a spare so one task dying is not a minute of 503s |
+| `DATABASE` | *(optional)* `aurora` | Which database serves: `aurora`, `prepare` or `instance` — see "Moving off Aurora" |
 | `DB_ENGINE_VERSION` | *(optional)* `16.11` | Aurora PostgreSQL version. AWS retires old minor versions; list what the region offers with `aws rds describe-db-engine-versions --engine aurora-postgresql --region ap-south-1 --query "DBEngineVersions[].EngineVersion"` |
 
-If you later switch AI editing to Claude, put `ANTHROPIC_API_KEY` in AWS
-Secrets Manager and inject it in `infra/lib/services-stack.ts` — not in GitHub.
+### AI editing with a Claude API key
+
+1. GitHub → Settings → Environments → `production` → add the **secret**
+   `ANTHROPIC_API_KEY` (a secret, not a variable: variables are readable).
+2. GitHub variables: set `ZSITE_AI_PROVIDER` to `anthropic`, and delete
+   `ZSITE_AI_MODEL` and `ZSITE_AI_FALLBACK_MODEL` if they name Bedrock models
+   (empty = `claude-opus-5`).
+3. Deploy. The pipeline hands the key to CloudFormation as a hidden parameter,
+   which keeps it in AWS Secrets Manager; only the studio and worker get it.
+
+To change the key, update the GitHub secret and deploy a new commit (services
+read the key when they start, and a new commit restarts them).
+
+Pictures (`ZSITE_IMAGE_MODEL`) still use Bedrock. To go back, clear
+`ZSITE_AI_PROVIDER` and deploy.
 
 ## AWS: one-time setup (about 15 minutes, in the console)
 
@@ -195,3 +212,26 @@ Merge to `main` (or push the first commit to it). The first run takes about
 - **Deleting everything:** the database has deletion protection and snapshots
   on delete; the `zsite/app` secret is retained. Disable protection
   deliberately before `cdk destroy`.
+
+## Moving off Aurora
+
+`DATABASE` moves the data from Aurora to a `db.t4g.micro` RDS PostgreSQL
+instance (≈ $17/month instead of ≈ $67). Take the steps in order:
+
+1. **Prepare.** Set the variable `DATABASE=prepare` and deploy. The instance and
+   the copy task appear; Aurora still serves.
+2. **Rehearse.** Run the copy task (`CopyTaskDefinitionArn` in the stack's
+   outputs, same subnets and security group as the migration task). It recreates
+   the instance's database from Aurora and compares every table. Aurora is only read.
+3. **Cut over, at a quiet time.** Run the copy task with `FINAL=1` in its
+   environment. That first makes Aurora read-only, so sites keep loading but
+   sign-ins, orders and edits fail until the switch is finished. The task fails
+   if any table differs. Then set `DATABASE=instance` and deploy.
+4. **Remove Aurora** in a later change, after a week or so without trouble.
+
+To undo step 3 before the switch, run on Aurora, as `zsite_admin`:
+`set default_transaction_read_only = off; alter database zsite reset default_transaction_read_only;`
+(the first statement matters: the setting applies to your session too). To go back after the
+switch, do the same and set `DATABASE=prepare`; anything written to the instance
+in the meantime stays there and must be copied by hand. Never go from
+`instance` straight to `aurora`: that asks CloudFormation to delete the instance.
