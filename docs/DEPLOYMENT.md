@@ -223,7 +223,10 @@ instance (≈ $17/month instead of ≈ $67). Take the steps in order:
 2. **Rehearse.** Run the copy task (`CopyTaskDefinitionArn` in the stack's
    outputs, same subnets and security group as the migration task). It recreates
    the instance's database from Aurora and compares every table. Aurora is only read.
-3. **Cut over, at a quiet time.** Run the copy task with `FINAL=1` in its
+3. **Cut over, at a quiet time.** First stop the worker (set its service's desired
+   count to 0 and wait for the task to end): a job caught half-way could not be
+   marked done and would run again on the new database, sending an order twice.
+   Check the count is back to 1 after the deploy. Then run the copy task with `FINAL=1` in its
    environment. That first makes Aurora read-only, so sites keep loading but
    sign-ins, orders and edits fail until the switch is finished. The task fails
    if any table differs. Then set `DATABASE=instance` and deploy.
